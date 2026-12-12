@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/zlib"
 	"io"
+	"sync"
 
 	"github.com/golang/snappy"
 	"github.com/klauspost/compress/zstd"
@@ -121,6 +122,22 @@ func CompressWithRawLevel(alg Algorithm, input []byte, rawLevel int) ([]byte, Er
 	return compressInternal(alg, input, true, rawLevel, LevelDefault)
 }
 
+// zlibStreamReader is what zlib.NewReader returns: the stream reader together with
+// the Reset that prepares it for the next stream.
+type zlibStreamReader interface {
+	io.Reader
+	zlib.Resetter
+}
+
+// Creating a decoder costs as much as decoding a message of a kilobyte, or more, so
+// decoders are kept between calls. A decoder belongs to one goroutine from Get to Put.
+// Decoders are not closed, so the buffers one has grown stay allocated while it is in
+// the pool.
+var (
+	zstdDecoders sync.Pool // *zstd.Decoder
+	zlibReaders  sync.Pool // zlibStreamReader
+)
+
 // Decompress decompresses input data using the given algorithm.
 // originalSize is the expected size of the decompressed data; 0 means auto-detect when supported.
 func Decompress(alg Algorithm, input []byte, originalSize int) ([]byte, ErrorCode) {
@@ -130,12 +147,18 @@ func Decompress(alg Algorithm, input []byte, originalSize int) ([]byte, ErrorCod
 
 	switch alg {
 	case AlgorithmZstd:
-		decoder, err := zstd.NewReader(nil)
-		if err != nil {
-			return nil, ErrorCodeOperation
+		decoder, _ := zstdDecoders.Get().(*zstd.Decoder)
+		if decoder == nil {
+			// Only one block decoder is needed: concurrent callers each hold their own.
+			var err error
+			decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				return nil, ErrorCodeOperation
+			}
 		}
-		defer decoder.Close()
+		// Put is not deferred: a decoder that panicked in DecodeAll stays out of the pool.
 		output, err := decoder.DecodeAll(input, nil)
+		zstdDecoders.Put(decoder)
 		if err != nil {
 			return nil, ErrorCodeOperation
 		}
@@ -179,12 +202,18 @@ func Decompress(alg Algorithm, input []byte, originalSize int) ([]byte, ErrorCod
 		if originalSize <= 0 {
 			return nil, ErrorCodeInvalidParam
 		}
-		reader, err := zlib.NewReader(bytes.NewReader(input))
-		if err != nil {
+		reader, ok := zlibReaders.Get().(zlibStreamReader)
+		if !ok {
+			created, err := zlib.NewReader(bytes.NewReader(input))
+			if err != nil {
+				return nil, ErrorCodeOperation
+			}
+			reader = created.(zlibStreamReader)
+		} else if err := reader.Reset(bytes.NewReader(input), nil); err != nil {
 			return nil, ErrorCodeOperation
 		}
-		defer reader.Close()
 		output, err := io.ReadAll(reader)
+		zlibReaders.Put(reader)
 		if err != nil {
 			return nil, ErrorCodeOperation
 		}
